@@ -5,6 +5,7 @@ CONFIG += ordered
 
 contains(CONFIG, tests) {
     SUBDIRS += vrr
+    SUBDIRS += mat10transport
 } else {
     message(VRR tests are disabled; rerun qmake with CONFIG+=tests)
 }

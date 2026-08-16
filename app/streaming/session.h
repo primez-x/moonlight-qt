@@ -11,6 +11,8 @@
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
 
+class AtmosMatRenderer;
+
 class SupportedVideoFormatList : public QList<int>
 {
 public:
@@ -238,6 +240,9 @@ private:
     void arDecodeAndPlaySample(char* sampleData, int sampleLength);
 
     static
+    bool arSubmitMat10Record(const uint8_t* record, uint32_t recordLength);
+
+    static
     int drSetup(int videoFormat, int width, int height, int frameRate, void*, int);
 
     static
@@ -289,6 +294,7 @@ private:
 
     OpusMSDecoder* m_OpusDecoder;
     IAudioRenderer* m_AudioRenderer;
+    AtmosMatRenderer* m_AtmosMatRenderer;
     OPUS_MULTISTREAM_CONFIGURATION m_ActiveAudioConfig;
     OPUS_MULTISTREAM_CONFIGURATION m_OriginalAudioConfig;
     int m_AudioSampleCount;

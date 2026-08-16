@@ -1,5 +1,6 @@
 #include "../session.h"
 #include "renderers/renderer.h"
+#include "renderers/atmosmat.h"
 
 #ifdef HAVE_SLAUDIO
 #include "renderers/slaud.h"
@@ -102,6 +103,16 @@ int Session::getAudioRendererCapabilities(int audioConfiguration)
     // All audio renderers support arbitrary audio duration
     caps |= CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION;
 
+    QByteArray matDescriptor;
+    if (AtmosMatRenderer::preflight(&matDescriptor) && LiSetMat10ClientCapability(matDescriptor.constData())) {
+        caps |= CAPABILITY_SUPPORTS_MAT10;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MAT10 endpoint preflight passed for current default HDMI render endpoint");
+    }
+    else {
+        LiSetMat10ClientCapability(nullptr);
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "MAT10 disabled: current render endpoint did not pass exact exclusive preflight");
+    }
+
 #ifdef STEAM_LINK
     // Steam Link devices have slow Opus decoders
     caps |= CAPABILITY_SLOW_OPUS_DECODER;
@@ -143,8 +154,25 @@ void Session::arCleanup()
     delete s_ActiveSession->m_AudioRenderer;
     s_ActiveSession->m_AudioRenderer = nullptr;
 
+    delete s_ActiveSession->m_AtmosMatRenderer;
+    s_ActiveSession->m_AtmosMatRenderer = nullptr;
+
     opus_multistream_decoder_destroy(s_ActiveSession->m_OpusDecoder);
     s_ActiveSession->m_OpusDecoder = nullptr;
+}
+
+bool Session::arSubmitMat10Record(const uint8_t* record, uint32_t recordLength)
+{
+    if (s_ActiveSession == nullptr) return false;
+    if (s_ActiveSession->m_AtmosMatRenderer == nullptr) {
+        s_ActiveSession->m_AtmosMatRenderer = new AtmosMatRenderer();
+        if (!s_ActiveSession->m_AtmosMatRenderer->start()) {
+            delete s_ActiveSession->m_AtmosMatRenderer;
+            s_ActiveSession->m_AtmosMatRenderer = nullptr;
+            return false;
+        }
+    }
+    return s_ActiveSession->m_AtmosMatRenderer->submit(record, recordLength);
 }
 
 void Session::arDecodeAndPlaySample(char* sampleData, int sampleLength)
