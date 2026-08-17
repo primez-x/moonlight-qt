@@ -40,7 +40,16 @@
 #include <QImage>
 #include <QGuiApplication>
 #include <QCursor>
+#include <QMutex>
 #include <QScreen>
+
+#include <deque>
+#include <iterator>
+
+#ifdef Q_OS_WIN32
+#include "backend/clientdisplaycapabilities_win.h"
+#endif
+#include "backend/clientdisplaynegotiation.h"
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QQuickOpenGLUtils>
@@ -65,31 +74,212 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
 };
 
 Session* Session::s_ActiveSession;
+std::atomic<quint64> Session::s_ActiveSessionGeneration {0};
+std::atomic<quint64> Session::s_NextConnectionGeneration {0};
 QSemaphore Session::s_ActiveSessionSemaphore(1);
+
+namespace
+{
+QMutex s_ConnectionStartWorkerLock;
+SessionConnectionStartWorker* s_ConnectionStartWorker = nullptr;
+
+constexpr int SDL_CODE_CONNECTION_TERMINATED = 106;
+
+struct ConnectionTerminationEvent
+{
+    quint64 generation;
+    int errorCode;
+    int portTestResults;
+};
+
+QMutex s_ConnectionTerminationEventLock;
+std::deque<ConnectionTerminationEvent> s_ConnectionTerminationEvents;
+
+std::optional<ConnectionTerminationEvent> takeConnectionTerminationEvent(quint64 generation)
+{
+    QMutexLocker locker(&s_ConnectionTerminationEventLock);
+    std::optional<ConnectionTerminationEvent> result;
+    for (auto it = s_ConnectionTerminationEvents.begin();
+         it != s_ConnectionTerminationEvents.end();) {
+        if (it->generation != generation) {
+            ++it;
+            continue;
+        }
+        if (!result.has_value()) {
+            result = *it;
+        }
+        it = s_ConnectionTerminationEvents.erase(it);
+    }
+    return result;
+}
+
+void discardConnectionTerminationEvents(quint64 generation)
+{
+    QMutexLocker locker(&s_ConnectionTerminationEventLock);
+    for (auto it = s_ConnectionTerminationEvents.begin();
+         it != s_ConnectionTerminationEvents.end();) {
+        if (it->generation == generation) {
+            it = s_ConnectionTerminationEvents.erase(it);
+        }
+        else {
+            ++it;
+        }
+    }
+}
+}
+
+class SessionConnectionStartHandoff
+{
+public:
+    explicit SessionConnectionStartHandoff(quint64 generation) :
+        m_State(generation)
+    {
+    }
+
+    ~SessionConnectionStartHandoff()
+    {
+        m_State.markSessionAbandoned();
+        m_State.markWorkerFinished();
+        if (!m_State.isConnectionCleanupClaimed()) {
+            interrupt();
+        }
+        finalizeAbandonedAttempt();
+    }
+
+    const SessionConnectionStartAttemptState& state() const
+    {
+        return m_State;
+    }
+
+    void interrupt()
+    {
+        m_State.requestInterruption();
+        LiInterruptConnection();
+    }
+
+    void abandonSession()
+    {
+        m_State.markSessionAbandoned();
+        if (!m_State.isConnectionCleanupClaimed()) {
+            interrupt();
+        }
+        finalizeAbandonedAttempt();
+    }
+
+    void workerFinished()
+    {
+        m_State.markWorkerFinished();
+        finalizeAbandonedAttempt();
+    }
+
+    void cleanupConnection()
+    {
+        if (m_State.claimConnectionCleanup()) {
+            LiStopConnection();
+        }
+    }
+
+    void releaseActiveSessionLease()
+    {
+        if (m_State.claimActiveSessionRelease()) {
+            Session::releaseActiveSessionLease(m_State.generation());
+        }
+    }
+
+private:
+    void finalizeAbandonedAttempt()
+    {
+        if (m_State.shouldFinalizeAbandonedAttempt()) {
+            cleanupConnection();
+            releaseActiveSessionLease();
+        }
+    }
+
+    SessionConnectionStartAttemptState m_State;
+};
 
 void Session::clStageStarting(int stage)
 {
-    // We know this is called on the same thread as LiStartConnection()
-    // which happens to be the main thread, so it's cool to interact
-    // with the GUI in these callbacks.
-    emit s_ActiveSession->stageStarting(QString::fromLocal8Bit(LiGetStageName(stage)));
+    const QString stageName = QString::fromLocal8Bit(LiGetStageName(stage));
+    QMutexLocker locker(&s_ConnectionStartWorkerLock);
+    if (s_ConnectionStartWorker != nullptr) {
+        s_ConnectionStartWorker->routeStageStarting(stageName);
+    }
+    else if (s_ActiveSession != nullptr) {
+        emit s_ActiveSession->stageStarting(stageName);
+    }
 }
 
 void Session::clStageFailed(int stage, int errorCode)
 {
     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
-    s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+    const int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
 
     char failingPorts[128];
     LiStringifyPortFlags(portFlags, ", ", failingPorts, sizeof(failingPorts));
-    emit s_ActiveSession->stageFailed(QString::fromLocal8Bit(LiGetStageName(stage)), errorCode, QString(failingPorts));
+
+    QMutexLocker locker(&s_ConnectionStartWorkerLock);
+    if (s_ConnectionStartWorker != nullptr) {
+        s_ConnectionStartWorker->routeStageFailed(
+                    QString::fromLocal8Bit(LiGetStageName(stage)),
+                    errorCode, QString(failingPorts), portTestResults);
+    }
+    else if (s_ActiveSession != nullptr) {
+        s_ActiveSession->m_PortTestResults = portTestResults;
+        emit s_ActiveSession->stageFailed(QString::fromLocal8Bit(LiGetStageName(stage)),
+                                          errorCode, QString(failingPorts));
+    }
 }
 
 void Session::clConnectionTerminated(int errorCode)
 {
-    unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
-    s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+    const quint64 generation = s_ActiveSessionGeneration.load(std::memory_order_acquire);
+    if (generation == 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Dropping termination callback without an active Session: %d",
+                    errorCode);
+        return;
+    }
+
+    const unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
+    const ConnectionTerminationEvent termination {
+        generation,
+        errorCode,
+        LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags),
+    };
+    {
+        QMutexLocker locker(&s_ConnectionTerminationEventLock);
+        s_ConnectionTerminationEvents.push_back(termination);
+    }
+
+    SDL_Event event = {};
+    event.type = SDL_USEREVENT;
+    event.user.code = SDL_CODE_CONNECTION_TERMINATED;
+    event.user.data1 = reinterpret_cast<void *>(static_cast<uintptr_t>(generation));
+    if (SDL_PushEvent(&event) < 0) {
+        QMutexLocker locker(&s_ConnectionTerminationEventLock);
+        for (auto it = s_ConnectionTerminationEvents.rbegin();
+             it != s_ConnectionTerminationEvents.rend(); ++it) {
+            if (it->generation == termination.generation &&
+                    it->errorCode == termination.errorCode &&
+                    it->portTestResults == termination.portTestResults) {
+                s_ConnectionTerminationEvents.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+}
+
+void Session::handleConnectionTerminated(quint64 generation, int errorCode,
+                                         int portTestResults)
+{
+    if (!isCurrentConnectionStart(generation)) {
+        return;
+    }
+
+    const unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
+    m_PortTestResults = portTestResults;
 
     // Display the termination dialog if this was not intended
     switch (errorCode) {
@@ -97,40 +287,40 @@ void Session::clConnectionTerminated(int errorCode)
         break;
 
     case ML_ERROR_NO_VIDEO_TRAFFIC:
-        s_ActiveSession->m_UnexpectedTermination = true;
+        m_UnexpectedTermination = true;
 
         char ports[128];
         SDL_assert(portFlags != 0);
         LiStringifyPortFlags(portFlags, ", ", ports, sizeof(ports));
-        emit s_ActiveSession->displayLaunchError(tr("No video received from host.") + "\n\n"+
-                                                 tr("Check your firewall and port forwarding rules for port(s): %1").arg(ports));
+        emit displayLaunchError(tr("No video received from host.") + "\n\n"+
+                                               tr("Check your firewall and port forwarding rules for port(s): %1").arg(ports));
         break;
 
     case ML_ERROR_NO_VIDEO_FRAME:
-        s_ActiveSession->m_UnexpectedTermination = true;
-        emit s_ActiveSession->displayLaunchError(tr("Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection."));
+        m_UnexpectedTermination = true;
+        emit displayLaunchError(tr("Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection."));
         break;
 
     case ML_ERROR_PROTECTED_CONTENT:
     case ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
-        s_ActiveSession->m_UnexpectedTermination = true;
-        emit s_ActiveSession->displayLaunchError(tr("Something went wrong on your host PC when starting the stream.") + "\n\n" +
-                                                 tr("Make sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC."));
+        m_UnexpectedTermination = true;
+        emit displayLaunchError(tr("Something went wrong on your host PC when starting the stream.") + "\n\n" +
+                                               tr("Make sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC."));
         break;
 
     case ML_ERROR_FRAME_CONVERSION:
-        s_ActiveSession->m_UnexpectedTermination = true;
-        emit s_ActiveSession->displayLaunchError(tr("The host PC reported a fatal video encoding error.") + "\n\n" +
-                                                 tr("Try disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution."));
+        m_UnexpectedTermination = true;
+        emit displayLaunchError(tr("The host PC reported a fatal video encoding error.") + "\n\n"+
+                                               tr("Try disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution."));
         break;
 
     default:
-        s_ActiveSession->m_UnexpectedTermination = true;
+        m_UnexpectedTermination = true;
 
         // We'll assume large errors are hex values
         bool hexError = qAbs(errorCode) > 1000;
-        emit s_ActiveSession->displayLaunchError(tr("Connection terminated") + "\n\n" +
-                                                 tr("Error code: %1").arg(errorCode, hexError ? 8 : 0, hexError ? 16 : 10, QChar('0')));
+        emit displayLaunchError(tr("Connection terminated") + "\n\n"+
+                                               tr("Error code: %1").arg(errorCode, hexError ? 8 : 0, hexError ? 16 : 10, QChar('0')));
         break;
     }
 
@@ -605,6 +795,14 @@ Session::Session(NvComputer* computer, NvApp& app, StreamingPreferences *prefere
       m_MouseEmulationRefCount(0),
       m_FlushingWindowEventsRef(0),
       m_ShouldExit(false),
+      m_ClientDisplayProbeWindow(nullptr),
+#ifdef Q_OS_WIN32
+      m_ClientDisplayPreparationState(ClientDisplayPreparationState::Unprepared),
+      m_ClientDisplayPreparationGeneration(0),
+#endif
+      m_ConnectionStartIssued(false),
+      m_DeferredCleanupDispatched(false),
+      m_ConnectionGeneration(0),
       m_AsyncConnectionSuccess(false),
       m_PortTestResults(0),
       m_OpusDecoder(nullptr),
@@ -619,8 +817,89 @@ Session::~Session()
     // NB: This may not get destroyed for a long time! Don't put any non-trivial cleanup here.
     // Use Session::exec() or DeferredSessionCleanupTask instead.
 
+    if (m_ConnectionStartHandoff) {
+        if (s_ActiveSession == this &&
+                s_ActiveSessionGeneration.load(std::memory_order_acquire) == m_ConnectionGeneration) {
+            s_ActiveSession = nullptr;
+        }
+        m_ConnectionStartHandoff->abandonSession();
+        m_ConnectionStartHandoff.reset();
+    }
+
+    SDL_DestroyWindow(m_ClientDisplayProbeWindow);
     SDL_DestroyMutex(m_DecoderLock);
 }
+
+#ifdef Q_OS_WIN32
+bool Session::ensureClientDisplayProbeWindow()
+{
+    if (!m_QtWindow || !m_QtWindow->screen()) {
+        return false;
+    }
+
+    if (!m_ClientDisplayProbeWindow) {
+        m_ClientDisplayProbeWindow = StreamUtils::createTestWindow();
+    }
+    if (!m_ClientDisplayProbeWindow) {
+        return false;
+    }
+
+    const QRect geometry = m_QtWindow->screen()->geometry();
+    SDL_SetWindowPosition(
+        m_ClientDisplayProbeWindow,
+        geometry.left(),
+        geometry.top());
+    return true;
+}
+
+void Session::invalidateClientDisplayPreparation()
+{
+    m_ClientDisplayCapabilities.clear();
+    m_ClientDisplayPreparation.reset();
+    SDL_DestroyWindow(m_ClientDisplayProbeWindow);
+    m_ClientDisplayProbeWindow = nullptr;
+    m_ClientDisplayPreparationState = ClientDisplayPreparationState::Invalidated;
+    ++m_ClientDisplayPreparationGeneration;
+}
+
+bool Session::finalizeClientDisplayPreparation(const NvComputer& computerSnapshot)
+{
+    m_ClientDisplayCapabilities.clear();
+    m_ClientDisplayPreparation.reset();
+
+    if (!m_Preferences->enableHdr ||
+            !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ||
+            computerSnapshot.isNvidiaServerSoftware ||
+            computerSnapshot.clientDisplayCapabilitiesVersion != 1 ||
+            !m_QtWindow || !m_QtWindow->screen()) {
+        m_ClientDisplayPreparationState = ClientDisplayPreparationState::Completed;
+        return false;
+    }
+
+    // The probe is a GUI-thread lease. Recreate it if initialization could not
+    // retain one, and always retarget it to the current selected screen before
+    // the final collection. This catches a display move or hotplug between
+    // initialize() and start().
+    if (!ensureClientDisplayProbeWindow()) {
+        invalidateClientDisplayPreparation();
+        return false;
+    }
+
+    const auto preparation = ClientDisplayCapabilitiesWin::collectClientDisplayPreparation(
+        m_QtWindow->screen(),
+        reinterpret_cast<quintptr>(m_ClientDisplayProbeWindow),
+        ClientDisplayCapabilitiesWin::makeWindowsCollectorProvider());
+    if (!preparation.has_value()) {
+        invalidateClientDisplayPreparation();
+        return false;
+    }
+
+    m_ClientDisplayPreparation = preparation;
+    m_ClientDisplayCapabilities = preparation->encodedCapabilities;
+    m_ClientDisplayPreparationState = ClientDisplayPreparationState::Prepared;
+    return true;
+}
+#endif
 
 void Session::snapshotPresentationSettings(SDL_Window* window)
 {
@@ -706,6 +985,15 @@ bool Session::initialize(QQuickWindow* qtWindow)
 {
     m_QtWindow = qtWindow;
 
+#ifdef Q_OS_WIN32
+    SDL_DestroyWindow(m_ClientDisplayProbeWindow);
+    m_ClientDisplayProbeWindow = nullptr;
+    m_ClientDisplayCapabilities.clear();
+    m_ClientDisplayPreparation.reset();
+    m_ClientDisplayPreparationState = ClientDisplayPreparationState::Unprepared;
+    ++m_ClientDisplayPreparationGeneration;
+#endif
+
 #ifdef Q_OS_DARWIN
     if (qEnvironmentVariableIntValue("I_WANT_BUGGY_FULLSCREEN") == 0) {
         // If we have a notch and the user specified one of the two native display modes
@@ -752,6 +1040,9 @@ bool Session::initialize(QQuickWindow* qtWindow)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "SDL_InitSubSystem(SDL_INIT_VIDEO) failed: %s",
                      SDL_GetError());
+#ifdef Q_OS_WIN32
+        invalidateClientDisplayPreparation();
+#endif
         return false;
     }
 
@@ -774,6 +1065,9 @@ bool Session::initialize(QQuickWindow* qtWindow)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                      "Failed to create window for hardware decode test: %s",
                      SDL_GetError());
+#ifdef Q_OS_WIN32
+        invalidateClientDisplayPreparation();
+#endif
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return false;
     }
@@ -1071,12 +1365,31 @@ bool Session::initialize(QQuickWindow* qtWindow)
         ret = populateDecoderProperties(testWindow);
     }
 
-    SDL_DestroyWindow(testWindow);
-
     if (!ret) {
+#ifdef Q_OS_WIN32
+        invalidateClientDisplayPreparation();
+#endif
+        SDL_DestroyWindow(testWindow);
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return false;
     }
+
+#ifdef Q_OS_WIN32
+    // Retain a hidden SDL window on the selected display until start() takes
+    // the GUI-thread display capability snapshot. The collector needs SDL
+    // display placement, not the Qt native HWND.
+    m_ClientDisplayProbeWindow = StreamUtils::createTestWindow();
+    if (m_ClientDisplayProbeWindow) {
+        SDL_SetWindowPosition(m_ClientDisplayProbeWindow, x, y);
+        m_ClientDisplayPreparationState = ClientDisplayPreparationState::Prepared;
+        ++m_ClientDisplayPreparationGeneration;
+    }
+    else {
+        invalidateClientDisplayPreparation();
+    }
+#endif
+
+    SDL_DestroyWindow(testWindow);
 
     return true;
 }
@@ -1375,15 +1688,21 @@ bool Session::validateLaunch(SDL_Window* testWindow)
 class DeferredSessionCleanupTask : public QRunnable
 {
 public:
-    DeferredSessionCleanupTask(Session* session) :
-        m_Session(session) {}
+    DeferredSessionCleanupTask(
+            Session* session,
+            QSharedPointer<SessionConnectionStartHandoff> handoff) :
+        m_Session(session),
+        m_Handoff(std::move(handoff))
+    {
+    }
 
 private:
     virtual ~DeferredSessionCleanupTask() override
     {
-        // Allow another session to start now that we're cleaned up
-        Session::s_ActiveSession = nullptr;
-        Session::s_ActiveSessionSemaphore.release();
+        // Allow another session to start now that we're cleaned up. The
+        // generation-tagged handoff makes this exactly once even if an
+        // interruption or stale worker result also tries to release it.
+        m_Handoff->releaseActiveSessionLease();
 
         // Notify that the session is ready to be cleaned up
         emit m_Session->readyForDeletion();
@@ -1410,7 +1729,7 @@ private:
         SDL_assert(m_Session->m_VideoDecoder == nullptr);
 
         // Finish cleanup of the connection state
-        LiStopConnection();
+        m_Handoff->cleanupConnection();
 
         // Perform a best-effort app quit
         if (shouldQuit) {
@@ -1434,6 +1753,7 @@ private:
     }
 
     Session* m_Session;
+    QSharedPointer<SessionConnectionStartHandoff> m_Handoff;
 };
 
 void Session::getWindowDimensions(int& x, int& y,
@@ -1679,162 +1999,179 @@ void Session::notifyMouseEmulationMode(bool enabled)
     }
 }
 
-class AsyncConnectionStartThread : public QThread
+SessionConnectionStartWorker::SessionConnectionStartWorker(
+        SessionConnectionStartRequest request,
+        QSharedPointer<SessionConnectionStartHandoff> handoff) :
+    QThread(nullptr),
+    m_Request(std::move(request)),
+    m_Handoff(std::move(handoff))
 {
-public:
-    AsyncConnectionStartThread(Session* session) :
-        QThread(nullptr),
-        m_Session(session)
-    {
-        setObjectName("Async Conn Start");
+    setObjectName("Async Conn Start");
+}
+
+SessionConnectionStartWorker::~SessionConnectionStartWorker() = default;
+
+quint64 SessionConnectionStartWorker::generation() const
+{
+    return m_Request.generation;
+}
+
+bool SessionConnectionStartWorker::succeeded() const
+{
+    return m_Succeeded;
+}
+
+int SessionConnectionStartWorker::portTestResults() const
+{
+    return m_PortTestResults.load(std::memory_order_acquire);
+}
+
+void SessionConnectionStartWorker::routeStageStarting(QString stage)
+{
+    if (!m_Handoff->state().isInterruptionRequested()) {
+        emit startStageStarting(m_Request.generation, std::move(stage));
+    }
+}
+
+void SessionConnectionStartWorker::routeStageFailed(
+        QString stage, int errorCode, QString failingPorts, int portTestResults)
+{
+    m_PortTestResults.store(portTestResults, std::memory_order_release);
+    if (!m_Handoff->state().isInterruptionRequested()) {
+        emit startStageFailed(m_Request.generation, std::move(stage), errorCode,
+                              std::move(failingPorts), portTestResults);
+    }
+}
+
+bool SessionConnectionStartWorker::interruptIfRequested()
+{
+    if (!m_Handoff->state().isInterruptionRequested()) {
+        return false;
     }
 
-    void run() override
-    {
-        m_Session->m_AsyncConnectionSuccess = m_Session->startConnectionAsync();
-    }
+    LiInterruptConnection();
+    return true;
+}
 
-    Session* m_Session;
-};
-
-// Called in a non-main thread
-bool Session::startConnectionAsync()
+// Called in a non-main thread. All inputs below are immutable owned values;
+// this worker never reads from or writes to Session.
+void SessionConnectionStartWorker::run()
 {
-    // The UI should have ensured the old game was already quit
-    // if we decide to stream a different game.
-    Q_ASSERT(m_Computer->currentGameId == 0 ||
-             m_Computer->currentGameId == m_App.id);
+    struct WorkerCompletion
+    {
+        QSharedPointer<SessionConnectionStartHandoff> handoff;
 
-    bool enableGameOptimizations;
-    if (m_Computer->isNvidiaServerSoftware) {
-        // GFE will set all settings to 720p60 if it doesn't recognize
-        // the chosen resolution. Avoid that by disabling SOPS when it
-        // is not streaming a supported resolution.
-        enableGameOptimizations = false;
-        for (const NvDisplayMode &mode : std::as_const(m_Computer->displayModes)) {
-            if (mode.width == m_StreamConfig.width &&
-                    mode.height == m_StreamConfig.height) {
-                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                            "Found host supported resolution: %dx%d",
-                            mode.width, mode.height);
-                enableGameOptimizations = m_Preferences->gameOptimizations;
-                break;
-            }
+        ~WorkerCompletion()
+        {
+            handoff->workerFinished();
         }
-    }
-    else {
-        // Always send SOPS to Sunshine because we may repurpose the
-        // option to control whether the display mode is adjusted
-        enableGameOptimizations = m_Preferences->gameOptimizations;
-    }
+    } completion {m_Handoff};
 
+    STREAM_CONFIGURATION streamConfig = m_Request.streamConfig;
+    CONNECTION_LISTENER_CALLBACKS connectionCallbacks = m_Request.connectionCallbacks;
+    DECODER_RENDERER_CALLBACKS videoCallbacks = m_Request.videoCallbacks;
+    AUDIO_RENDERER_CALLBACKS audioCallbacks = m_Request.audioCallbacks;
     QString rtspSessionUrl;
 
-    try {
-        NvHTTP http(m_Computer);
-        http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
-                      m_Computer->isNvidiaServerSoftware,
-                      m_App.id, &m_StreamConfig,
-                      enableGameOptimizations,
-                      m_Preferences->playAudioOnHost,
-                      m_InputHandler->getAttachedGamepadMask(),
-                      !m_Preferences->multiController,
-                      rtspSessionUrl);
-    } catch (const GfeHttpResponseException& e) {
-        emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
-        return false;
-    } catch (const QtNetworkReplyException& e) {
-        emit displayLaunchError(e.toQString());
-        return false;
+    if (interruptIfRequested()) {
+        return;
     }
 
-    QByteArray hostnameStr = m_Computer->activeAddress.address().toUtf8();
-    QByteArray siAppVersion = m_Computer->appVersion.toUtf8();
+    try {
+        NvHTTP http(m_Request.hostAddress,
+                    m_Request.hostHttpsPort,
+                    m_Request.hostServerCertificate,
+                    !m_Request.isNvidiaServerSoftware);
+
+        // Cancellation may have arrived while the HTTP client was being set up.
+        if (interruptIfRequested()) {
+            return;
+        }
+
+        const bool sendClientDisplayCapabilities =
+            !m_Request.isNvidiaServerSoftware &&
+            ClientDisplayNegotiation::shouldSend(
+                m_Request.clientDisplayCapabilitiesVersion,
+                m_Request.effectiveHdrSession,
+                m_Request.clientDisplayCapabilities
+            );
+        http.startApp(m_Request.currentGameId != 0 ? "resume" : "launch",
+                      m_Request.isNvidiaServerSoftware,
+                      m_Request.appId, &streamConfig,
+                      m_Request.enableGameOptimizations,
+                      m_Request.playAudioOnHost,
+                      m_Request.gamepadMask,
+                      m_Request.persistGameControllersOnDisconnect,
+                      sendClientDisplayCapabilities
+                          ? m_Request.clientDisplayCapabilities
+                          : QByteArray(),
+                      rtspSessionUrl);
+
+        if (interruptIfRequested()) {
+            return;
+        }
+    } catch (const GfeHttpResponseException& e) {
+        if (!interruptIfRequested()) {
+            emit startLaunchError(m_Request.generation,
+                                  QCoreApplication::translate(
+                                      "Session", "Host returned error: %1")
+                                  .arg(e.toQString()));
+        }
+        return;
+    } catch (const QtNetworkReplyException& e) {
+        if (!interruptIfRequested()) {
+            emit startLaunchError(m_Request.generation, e.toQString());
+        }
+        return;
+    }
+
+    const QByteArray hostname = m_Request.hostAddress.address().toUtf8();
+    const QByteArray rtspSessionUrlBytes = rtspSessionUrl.toUtf8();
 
     SERVER_INFORMATION hostInfo;
-    hostInfo.address = hostnameStr.data();
-    hostInfo.serverInfoAppVersion = siAppVersion.data();
-    hostInfo.serverCodecModeSupport = m_Computer->serverCodecModeSupport;
-
-    // Older GFE versions didn't have this field
-    QByteArray siGfeVersion;
-    if (!m_Computer->gfeVersion.isEmpty()) {
-        siGfeVersion = m_Computer->gfeVersion.toUtf8();
+    LiInitializeServerInformation(&hostInfo);
+    hostInfo.address = hostname.constData();
+    hostInfo.serverInfoAppVersion = m_Request.serverInfoAppVersion.constData();
+    hostInfo.serverCodecModeSupport = m_Request.serverCodecModeSupport;
+    if (!m_Request.serverInfoGfeVersion.isEmpty()) {
+        hostInfo.serverInfoGfeVersion = m_Request.serverInfoGfeVersion.constData();
     }
-    if (!siGfeVersion.isEmpty()) {
-        hostInfo.serverInfoGfeVersion = siGfeVersion.data();
+    if (!rtspSessionUrlBytes.isEmpty()) {
+        hostInfo.rtspSessionUrl = rtspSessionUrlBytes.constData();
     }
 
-    // Older GFE and Sunshine versions didn't have this field
-    QByteArray rtspSessionUrlStr;
-    if (!rtspSessionUrl.isEmpty()) {
-        rtspSessionUrlStr = rtspSessionUrl.toUtf8();
-        hostInfo.rtspSessionUrl = rtspSessionUrlStr.data();
+    if (interruptIfRequested()) {
+        return;
     }
 
-    if (m_Preferences->packetSize != 0) {
-        // Override default packet size and remote streaming detection
-        // NB: Using STREAM_CFG_AUTO will cap our packet size at 1024 for remote hosts.
-        m_StreamConfig.streamingRemotely = STREAM_CFG_LOCAL;
-        m_StreamConfig.packetSize = m_Preferences->packetSize;
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                    "Using custom packet size: %d bytes",
-                    m_Preferences->packetSize);
+    {
+        QMutexLocker locker(&s_ConnectionStartWorkerLock);
+        SDL_assert(s_ConnectionStartWorker == nullptr);
+        s_ConnectionStartWorker = this;
     }
-    else {
-        // Use 1392 byte video packets by default
-        m_StreamConfig.packetSize = 1392;
 
-        // getActiveAddressReachability() does network I/O, so we only attempt to check
-        // reachability if we've already contacted the PC successfully.
-        switch (m_Computer->getActiveAddressReachability()) {
-        case NvComputer::RI_LAN:
-            // This address is on-link, so treat it as a local address
-            // even if it's not in RFC 1918 space or it's an IPv6 address.
-            m_StreamConfig.streamingRemotely = STREAM_CFG_LOCAL;
-            break;
-        case NvComputer::RI_VPN:
-            // It looks like our route to this PC is over a VPN, so cap at 1024 bytes.
-            // Treat it as remote even if the target address is in RFC 1918 address space.
-            m_StreamConfig.streamingRemotely = STREAM_CFG_REMOTE;
-            m_StreamConfig.packetSize = 1024;
-            break;
-        default:
-            // If we don't have reachability info, let moonlight-common-c decide.
-            m_StreamConfig.streamingRemotely = STREAM_CFG_AUTO;
-            break;
+    const int err = LiStartConnection(&hostInfo, &streamConfig, &connectionCallbacks,
+                                      &videoCallbacks, &audioCallbacks,
+                                      nullptr, 0, nullptr, 0);
+
+    {
+        QMutexLocker locker(&s_ConnectionStartWorkerLock);
+        if (s_ConnectionStartWorker == this) {
+            s_ConnectionStartWorker = nullptr;
         }
     }
 
-    // If the user has chosen YUV444 without adjusting the bitrate but the host doesn't
-    // support YUV444 streaming, use the default non-444 bitrate for the stream instead.
-    // This should provide equivalent image quality for YUV420 as the stream would have
-    // had if the host supported YUV444 (though obviously with 4:2:0 subsampling).
-    // If the user has adjusted the bitrate from default, we'll assume they really wanted
-    // that value and not second guess them.
-    if (m_Preferences->enableYUV444 &&
-        !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_YUV444) &&
-        m_StreamConfig.bitrate == StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,
-                                                                          m_StreamConfig.height,
-                                                                          m_StreamConfig.fps,
-                                                                          true)) {
-        m_StreamConfig.bitrate = StreamingPreferences::getDefaultBitrate(m_StreamConfig.width,
-                                                                         m_StreamConfig.height,
-                                                                         m_StreamConfig.fps,
-                                                                         false);
+    if (interruptIfRequested()) {
+        return;
     }
 
-    int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
-                                &m_VideoCallbacks, &m_AudioCallbacks,
-                                NULL, 0, NULL, 0);
     if (err != 0) {
-        // We already displayed an error dialog in the stage failure
-        // listener.
-        return false;
+        // The stage failure listener already routed the user-facing error.
+        return;
     }
 
-    emit connectionStarted();
-    return true;
+    m_Succeeded = true;
+    emit startConnectionEstablished(m_Request.generation);
 }
 
 void Session::flushWindowEvents()
@@ -1867,29 +2204,227 @@ void Session::setShouldExit(bool quitHostApp)
     m_ShouldExit = true;
 }
 
+void Session::finalizeConnectionStreamConfig(const NvComputer& computerSnapshot)
+{
+    if (m_Preferences->packetSize != 0) {
+        // Override default packet size and remote streaming detection.
+        // Using STREAM_CFG_AUTO caps packet size at 1024 for remote hosts.
+        m_StreamConfig.streamingRemotely = STREAM_CFG_LOCAL;
+        m_StreamConfig.packetSize = m_Preferences->packetSize;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "Using custom packet size: %d bytes",
+                    m_Preferences->packetSize);
+    }
+    else {
+        // The host was already contacted successfully before Session starts,
+        // so this route probe normally completes immediately. It must finish
+        // before the immutable worker request is created.
+        m_StreamConfig.packetSize = 1392;
+        switch (computerSnapshot.getActiveAddressReachability()) {
+        case NvComputer::RI_LAN:
+            m_StreamConfig.streamingRemotely = STREAM_CFG_LOCAL;
+            break;
+        case NvComputer::RI_VPN:
+            m_StreamConfig.streamingRemotely = STREAM_CFG_REMOTE;
+            m_StreamConfig.packetSize = 1024;
+            break;
+        default:
+            m_StreamConfig.streamingRemotely = STREAM_CFG_AUTO;
+            break;
+        }
+    }
+
+    // Preserve equivalent image quality if a default YUV444 bitrate must be
+    // used for a negotiated YUV420 stream.
+    if (m_Preferences->enableYUV444 &&
+            !(m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_YUV444) &&
+            m_StreamConfig.bitrate == StreamingPreferences::getDefaultBitrate(
+                m_StreamConfig.width, m_StreamConfig.height, m_StreamConfig.fps, true)) {
+        m_StreamConfig.bitrate = StreamingPreferences::getDefaultBitrate(
+                    m_StreamConfig.width, m_StreamConfig.height, m_StreamConfig.fps, false);
+    }
+}
+
+bool Session::isCurrentConnectionStart(quint64 generation) const
+{
+    return m_ConnectionStartHandoff &&
+            m_ConnectionGeneration == generation &&
+            m_ConnectionStartHandoff->state().matchesGeneration(generation);
+}
+
+void Session::releaseActiveSessionLease(quint64 generation)
+{
+    if (s_ActiveSessionGeneration.load(std::memory_order_acquire) == generation) {
+        s_ActiveSession = nullptr;
+        s_ActiveSessionGeneration.store(0, std::memory_order_release);
+    }
+    discardConnectionTerminationEvents(generation);
+    s_ActiveSessionSemaphore.release();
+}
+
 void Session::start()
 {
+    if (m_ConnectionStartIssued) {
+        qWarning() << "Ignoring repeated start for Session generation"
+                   << m_ConnectionGeneration;
+        return;
+    }
+    m_ConnectionStartIssued = true;
+
     // Wait for any old session to finish cleanup
     s_ActiveSessionSemaphore.acquire();
 
-    // We're now active
+    m_ConnectionGeneration = s_NextConnectionGeneration.fetch_add(
+                1, std::memory_order_relaxed) + 1;
+    m_ConnectionStartHandoff = QSharedPointer<SessionConnectionStartHandoff>::create(
+                m_ConnectionGeneration);
+
+    // We're now active. The handoff owns the corresponding semaphore lease.
     s_ActiveSession = this;
+    s_ActiveSessionGeneration.store(m_ConnectionGeneration, std::memory_order_release);
+
+    NvComputer computerSnapshot;
+    {
+        QReadLocker locker(&m_Computer->lock);
+        computerSnapshot = *m_Computer;
+    }
+
+    m_ClientDisplayCapabilities.clear();
+#ifdef Q_OS_WIN32
+    // Finalize the value-only display snapshot on the GUI thread immediately
+    // before constructing the worker. The worker receives only the encoded
+    // bytes and the preparation generation; no QScreen, SDL window, or Windows
+    // handle crosses the thread boundary.
+    finalizeClientDisplayPreparation(computerSnapshot);
+    SDL_DestroyWindow(m_ClientDisplayProbeWindow);
+    m_ClientDisplayProbeWindow = nullptr;
+#endif
 
     // Initialize the gamepad code with our preferences
     // NB: m_InputHandler must be initialize before starting the connection.
     m_InputHandler = new SdlInputHandler(*m_Preferences, m_StreamConfig.width, m_StreamConfig.height);
 
-    // Kick off the async connection thread then return to the caller to pump the event loop
-    auto thread = new AsyncConnectionStartThread(this);
-    QObject::connect(thread, &QThread::finished, this, &Session::exec);
+    finalizeConnectionStreamConfig(computerSnapshot);
+
+    // The UI should have ensured the old game was already quit if we decide
+    // to stream a different game.
+    Q_ASSERT(computerSnapshot.currentGameId == 0 ||
+             computerSnapshot.currentGameId == m_App.id);
+
+    bool enableGameOptimizations = m_Preferences->gameOptimizations;
+    if (computerSnapshot.isNvidiaServerSoftware) {
+        // GFE resets unrecognized resolutions to 720p60 when SOPS is enabled.
+        enableGameOptimizations = false;
+        for (const NvDisplayMode& mode : std::as_const(computerSnapshot.displayModes)) {
+            if (mode.width == m_StreamConfig.width &&
+                    mode.height == m_StreamConfig.height) {
+                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                            "Found host supported resolution: %dx%d",
+                            mode.width, mode.height);
+                enableGameOptimizations = m_Preferences->gameOptimizations;
+                break;
+            }
+        }
+    }
+
+    const SessionConnectionStartRequest request {
+        m_ConnectionGeneration,
+        computerSnapshot.uuid,
+        computerSnapshot.activeAddress,
+        computerSnapshot.activeHttpsPort,
+        computerSnapshot.serverCert,
+        computerSnapshot.currentGameId,
+        m_App.id,
+        computerSnapshot.isNvidiaServerSoftware,
+        computerSnapshot.displayModes,
+        computerSnapshot.appVersion.toUtf8(),
+        computerSnapshot.gfeVersion.toUtf8(),
+        computerSnapshot.serverCodecModeSupport,
+        computerSnapshot.clientDisplayCapabilitiesVersion,
+        m_Preferences->enableHdr &&
+            (m_StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT),
+#ifdef Q_OS_WIN32
+        m_ClientDisplayPreparationGeneration,
+#else
+        0,
+#endif
+        m_StreamConfig,
+        k_ConnCallbacks,
+        m_VideoCallbacks,
+        m_AudioCallbacks,
+        enableGameOptimizations,
+        m_Preferences->playAudioOnHost,
+        m_InputHandler->getAttachedGamepadMask(),
+        !m_Preferences->multiController,
+        m_ClientDisplayCapabilities,
+    };
+
+    // The worker owns only the immutable request and shared cancellation/
+    // cleanup handoff. It has no pointer or reference to this Session.
+    auto thread = new SessionConnectionStartWorker(request, m_ConnectionStartHandoff);
+    QObject::connect(thread, &SessionConnectionStartWorker::startStageStarting,
+                     this, [this](quint64 generation, QString stage) {
+        if (isCurrentConnectionStart(generation) &&
+                m_ConnectionStartHandoff->state().acceptsEventOrResult(generation)) {
+            emit stageStarting(std::move(stage));
+        }
+    });
+    QObject::connect(thread, &SessionConnectionStartWorker::startStageFailed,
+                     this, [this](quint64 generation, QString stage, int errorCode,
+                                  QString failingPorts, int portTestResults) {
+        if (isCurrentConnectionStart(generation) &&
+                m_ConnectionStartHandoff->state().acceptsEventOrResult(generation)) {
+            m_PortTestResults = portTestResults;
+            emit stageFailed(std::move(stage), errorCode, std::move(failingPorts));
+        }
+    });
+    QObject::connect(thread, &SessionConnectionStartWorker::startLaunchError,
+                     this, [this](quint64 generation, QString text) {
+        if (isCurrentConnectionStart(generation) &&
+                m_ConnectionStartHandoff->state().acceptsEventOrResult(generation)) {
+            emit displayLaunchError(std::move(text));
+        }
+    });
+    QObject::connect(thread, &SessionConnectionStartWorker::startConnectionEstablished,
+                     this, [this](quint64 generation) {
+        if (isCurrentConnectionStart(generation) &&
+                m_ConnectionStartHandoff->state().acceptsEventOrResult(generation)) {
+            emit connectionStarted();
+        }
+    });
+    QObject::connect(thread, &QThread::finished, this, [this, thread]() {
+        if (!isCurrentConnectionStart(thread->generation())) {
+            return;
+        }
+
+        m_AsyncConnectionSuccess = thread->succeeded() &&
+                m_ConnectionStartHandoff->state().acceptsEventOrResult(
+                    thread->generation());
+        m_PortTestResults = thread->portTestResults();
+        exec();
+    });
     QObject::connect(thread, &QThread::finished, thread, &QThread::deleteLater);
     thread->start();
+#ifdef Q_OS_WIN32
+    m_ClientDisplayPreparationState = ClientDisplayPreparationState::HandedOff;
+#endif
 }
 
 void Session::interrupt()
 {
+#ifdef Q_OS_WIN32
+    if (m_ClientDisplayPreparationState == ClientDisplayPreparationState::Prepared) {
+        invalidateClientDisplayPreparation();
+    }
+#endif
+
     // Stop any connection in progress
-    LiInterruptConnection();
+    if (m_ConnectionStartHandoff) {
+        m_ConnectionStartHandoff->interrupt();
+    }
+    else {
+        LiInterruptConnection();
+    }
 
     // Inject a quit event to our SDL event loop
     SDL_Event event;
@@ -1898,14 +2433,29 @@ void Session::interrupt()
     SDL_PushEvent(&event);
 }
 
+void Session::dispatchDeferredCleanup()
+{
+    if (m_DeferredCleanupDispatched || !m_ConnectionStartHandoff) {
+        return;
+    }
+
+    m_DeferredCleanupDispatched = true;
+    QThreadPool::globalInstance()->start(
+                new DeferredSessionCleanupTask(this, m_ConnectionStartHandoff));
+}
+
 void Session::exec()
 {
+#ifdef Q_OS_WIN32
+    m_ClientDisplayPreparationState = ClientDisplayPreparationState::Completed;
+#endif
+
     // If the connection failed, clean up and abort the connection.
     if (!m_AsyncConnectionSuccess) {
         delete m_InputHandler;
         m_InputHandler = nullptr;
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
-        QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
+        dispatchDeferredCleanup();
         return;
     }
 
@@ -1992,7 +2542,7 @@ void Session::exec()
             delete m_InputHandler;
             m_InputHandler = nullptr;
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
-            QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
+            dispatchDeferredCleanup();
             return;
         }
     }
@@ -2154,6 +2704,23 @@ void Session::exec()
             case SDL_CODE_FLUSH_WINDOW_EVENT_BARRIER:
                 m_FlushingWindowEventsRef--;
                 break;
+            case SDL_CODE_CONNECTION_TERMINATED: {
+                const quint64 generation = static_cast<quint64>(
+                    reinterpret_cast<uintptr_t>(event.user.data1));
+                if (generation == m_ConnectionGeneration) {
+                    if (const auto termination = takeConnectionTerminationEvent(generation)) {
+                        handleConnectionTerminated(
+                            termination->generation,
+                            termination->errorCode,
+                            termination->portTestResults
+                        );
+                    }
+                }
+                else {
+                    discardConnectionTerminationEvents(generation);
+                }
+                break;
+            }
             case SDL_CODE_GAMECONTROLLER_RUMBLE:
                 m_InputHandler->rumble((uint16_t)(uintptr_t)event.user.data1,
                                        (uint16_t)((uintptr_t)event.user.data2 >> 16),
@@ -2550,5 +3117,5 @@ DispatchDeferredCleanup:
     // Cleanup can take a while, so dispatch it to a worker thread.
     // When it is complete, it will release our s_ActiveSessionSemaphore
     // reference.
-    QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
+    dispatchDeferredCleanup();
 }

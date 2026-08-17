@@ -100,6 +100,10 @@ public:
     int serverCodecModeSupport;
     QString gpuModel;
     bool isSupportedServerVersion;
+    // Runtime-only host negotiation state. This is intentionally not
+    // serialized or included in isEqualSerialized(): it is refreshed from
+    // the current serverinfo response and must never outlive that identity.
+    int clientDisplayCapabilitiesVersion = 0;
 
     // Persisted traits
     NvAddress localAddress;

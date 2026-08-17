@@ -174,6 +174,8 @@ SOURCES += \
     backend/identitymanager.cpp \
     backend/nvcomputer.cpp \
     backend/nvhttp.cpp \
+    backend/clientdisplaycapabilities.cpp \
+    backend/clientdisplaynegotiation.cpp \
     backend/nvpairingmanager.cpp \
     backend/computermanager.cpp \
     backend/boxartmanager.cpp \
@@ -219,6 +221,8 @@ HEADERS += \
     backend/identitymanager.h \
     backend/nvcomputer.h \
     backend/nvhttp.h \
+    backend/clientdisplaycapabilities.h \
+    backend/clientdisplaynegotiation.h \
     backend/nvpairingmanager.h \
     backend/computermanager.h \
     backend/boxartmanager.h \
@@ -415,6 +419,11 @@ win32:!winrt {
         streaming/video/ffmpeg-renderers/dxva2.h \
         streaming/video/ffmpeg-renderers/d3d11va.h \
         streaming/video/ffmpeg-renderers/pacer/dxvsyncsource.h
+}
+
+win32:!winrt {
+    SOURCES += backend/clientdisplaycapabilities_win.cpp
+    HEADERS += backend/clientdisplaycapabilities_win.h
 }
 macx {
     message(VideoToolbox renderer selected)

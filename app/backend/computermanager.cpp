@@ -45,6 +45,11 @@ private:
         // Ensure the machine that responded is the one we intended to contact
         if (m_Computer->uuid != newState.uuid) {
             qInfo() << "Found unexpected PC" << newState.name << "looking for" << m_Computer->name;
+            // Do not retain a capability advertisement across an identity
+            // mismatch. The response is not from the host represented by this
+            // NvComputer instance.
+            QWriteLocker lock(&m_Computer->lock);
+            m_Computer->clientDisplayCapabilitiesVersion = 0;
             return false;
         }
 
@@ -112,13 +117,17 @@ private:
             }
 
             // Check if we failed after all retry attempts
-            // Note: we don't need to acquire the read lock here,
-            // because we're on the writing thread.
+            QWriteLocker computerLock(&m_Computer->lock);
             if (!online && m_Computer->state != NvComputer::CS_OFFLINE) {
                 qInfo() << m_Computer->name << "is now offline";
                 m_Computer->state = NvComputer::CS_OFFLINE;
                 stateChanged = true;
             }
+            if (!online && m_Computer->clientDisplayCapabilitiesVersion != 0) {
+                m_Computer->clientDisplayCapabilitiesVersion = 0;
+                stateChanged = true;
+            }
+            computerLock.unlock();
 
             // Grab the applist if it's empty or it's been long enough that we need to refresh
             pollsSinceLastAppListFetch++;

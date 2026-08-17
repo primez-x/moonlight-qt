@@ -1,4 +1,5 @@
 #include "nvcomputer.h"
+#include "clientdisplaynegotiation.h"
 #include <Limelight.h>
 
 #include <QDebug>
@@ -205,12 +206,18 @@ NvHTTP::startApp(QString verb,
                  bool localAudio,
                  int gamepadMask,
                  bool persistGameControllersOnDisconnect,
+                 QByteArray clientDisplayCapabilities,
                  QString& rtspSessionUrl)
 {
     int riKeyId;
 
     memcpy(&riKeyId, streamConfig->remoteInputAesIv, sizeof(riKeyId));
     riKeyId = qFromBigEndian(riKeyId);
+
+    const QString capabilityArgument = (!isGfe && !clientDisplayCapabilities.isEmpty())
+            ? QStringLiteral("&clientDisplayCapabilities=") +
+              QString::fromLatin1(clientDisplayCapabilities)
+            : QString();
 
     QString response =
             openConnectionToString(m_BaseUrlHttps,
@@ -229,6 +236,7 @@ NvHTTP::startApp(QString verb,
                                    ((streamConfig->supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) ?
                                        "&hdrMode=1&clientHdrCapVersion=0&clientHdrCapSupportedFlagsInUint32=0&clientHdrCapMetaDataId=NV_STATIC_METADATA_TYPE_1&clientHdrCapDisplayData=0x0x0x0x0x0x0x0x0x0x0" :
                                         "")+
+                                   capabilityArgument+
                                    "&localAudioPlayMode="+QString::number(localAudio ? 1 : 0)+
                                    "&surroundAudioInfo="+QString::number(SURROUNDAUDIOINFO_FROM_AUDIO_CONFIGURATION(streamConfig->audioConfiguration))+
                                    "&remoteControllersBitmap="+QString::number(gamepadMask)+
@@ -497,6 +505,7 @@ NvHTTP::openConnection(QUrl baseUrl,
                  "&uuid=" + QUuid::createUuid().toRfc4122().toHex() +
                  ((arguments != nullptr) ? ("&" + arguments) : ""));
 
+    const QString redactedUrl = ClientDisplayNegotiation::redactUrlForLog(url);
     QNetworkRequest request(url);
 
     // Add our client certificate
@@ -525,7 +534,7 @@ NvHTTP::openConnection(QUrl baseUrl,
         QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
     }
     if (logLevel >= NvLogLevel::NVLL_VERBOSE) {
-        qInfo() << "Executing request:" << url.toString();
+        qInfo() << "Executing request:" << redactedUrl;
     }
     loop.exec(QEventLoop::ExcludeUserInputEvents);
 
@@ -533,7 +542,7 @@ NvHTTP::openConnection(QUrl baseUrl,
     if (!reply->isFinished())
     {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
-            qWarning() << "Aborting timed out request for" << url.toString();
+            qWarning() << "Aborting timed out request for" << redactedUrl;
         }
         reply->abort();
     }
@@ -548,7 +557,8 @@ NvHTTP::openConnection(QUrl baseUrl,
     if (reply->error() != QNetworkReply::NoError)
     {
         if (logLevel >= NvLogLevel::NVLL_ERROR) {
-            qWarning() << command << "request failed with error:" << reply->error();
+            qWarning() << command << "request failed with error:" << reply->error()
+                       << redactedUrl;
         }
 
         if (reply->error() == QNetworkReply::SslHandshakeFailedError) {

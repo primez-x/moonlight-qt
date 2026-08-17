@@ -1,15 +1,64 @@
 #pragma once
 
-#include <QSemaphore>
+#include <QByteArray>
 #include <QQuickWindow>
+#include <QSemaphore>
+#include <QSharedPointer>
+#include <QSslCertificate>
+#include <QThread>
+
+#include <optional>
 
 #include <Limelight.h>
 #include <opus_multistream.h>
+#include "sessionconnection.h"
 #include "settings/streamingpreferences.h"
 #include "input/input.h"
 #include "video/decoder.h"
 #include "audio/renderers/renderer.h"
 #include "video/overlaymanager.h"
+
+#ifdef Q_OS_WIN32
+#include "../backend/clientdisplaycapabilities_win.h"
+#endif
+
+class SessionConnectionStartHandoff;
+
+class SessionConnectionStartWorker : public QThread
+{
+    Q_OBJECT
+
+public:
+    SessionConnectionStartWorker(SessionConnectionStartRequest request,
+                                 QSharedPointer<SessionConnectionStartHandoff> handoff);
+    ~SessionConnectionStartWorker() override;
+
+    quint64 generation() const;
+    bool succeeded() const;
+    int portTestResults() const;
+
+    void routeStageStarting(QString stage);
+    void routeStageFailed(QString stage, int errorCode, QString failingPorts,
+                          int portTestResults);
+
+signals:
+    void startStageStarting(quint64 generation, QString stage);
+    void startStageFailed(quint64 generation, QString stage, int errorCode,
+                          QString failingPorts, int portTestResults);
+    void startLaunchError(quint64 generation, QString text);
+    void startConnectionEstablished(quint64 generation);
+
+protected:
+    void run() override;
+
+private:
+    bool interruptIfRequested();
+
+    const SessionConnectionStartRequest m_Request;
+    const QSharedPointer<SessionConnectionStartHandoff> m_Handoff;
+    std::atomic_int m_PortTestResults {0};
+    bool m_Succeeded = false;
+};
 
 class SupportedVideoFormatList : public QList<int>
 {
@@ -95,7 +144,7 @@ class Session : public QObject
 
     friend class SdlInputHandler;
     friend class DeferredSessionCleanupTask;
-    friend class AsyncConnectionStartThread;
+    friend class SessionConnectionStartHandoff;
 
 public:
     explicit Session(NvComputer* computer, NvApp& app, StreamingPreferences *preferences = nullptr);
@@ -146,7 +195,27 @@ signals:
 private:
     void exec();
 
-    bool startConnectionAsync();
+#ifdef Q_OS_WIN32
+    enum class ClientDisplayPreparationState {
+        Unprepared,
+        Prepared,
+        Invalidated,
+        HandedOff,
+        Completed,
+    };
+
+    bool finalizeClientDisplayPreparation(const NvComputer& computerSnapshot);
+    void invalidateClientDisplayPreparation();
+    bool ensureClientDisplayProbeWindow();
+#endif
+
+    void finalizeConnectionStreamConfig(const NvComputer& computerSnapshot);
+
+    bool isCurrentConnectionStart(quint64 generation) const;
+
+    void dispatchDeferredCleanup();
+
+    static void releaseActiveSessionLease(quint64 generation);
 
     bool validateLaunch(SDL_Window* testWindow);
 
@@ -201,6 +270,9 @@ private:
 
     static
     void clConnectionTerminated(int errorCode);
+
+    void handleConnectionTerminated(quint64 generation, int errorCode,
+                                    int portTestResults);
 
     static
     void clLogMessage(const char* format, ...);
@@ -278,6 +350,22 @@ private:
     int m_FlushingWindowEventsRef;
     QStringList m_LaunchWarnings;
     bool m_ShouldExit;
+    // Immutable value captured on the GUI thread before the connection worker
+    // starts. The worker never reads display objects or Windows handles.
+    QByteArray m_ClientDisplayCapabilities;
+    SDL_Window* m_ClientDisplayProbeWindow;
+
+#ifdef Q_OS_WIN32
+    std::optional<ClientDisplayCapabilitiesWin::ClientDisplayPreparation>
+        m_ClientDisplayPreparation;
+    ClientDisplayPreparationState m_ClientDisplayPreparationState;
+    quint64 m_ClientDisplayPreparationGeneration;
+#endif
+
+    bool m_ConnectionStartIssued;
+    bool m_DeferredCleanupDispatched;
+    quint64 m_ConnectionGeneration;
+    QSharedPointer<SessionConnectionStartHandoff> m_ConnectionStartHandoff;
 
     bool m_AsyncConnectionSuccess;
     int m_PortTestResults;
@@ -298,5 +386,7 @@ private:
 
     static CONNECTION_LISTENER_CALLBACKS k_ConnCallbacks;
     static Session* s_ActiveSession;
+    static std::atomic<quint64> s_ActiveSessionGeneration;
+    static std::atomic<quint64> s_NextConnectionGeneration;
     static QSemaphore s_ActiveSessionSemaphore;
 };
