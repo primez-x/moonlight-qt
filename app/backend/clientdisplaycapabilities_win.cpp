@@ -1,6 +1,7 @@
 #include "clientdisplaycapabilities_win.h"
 
 #include <QElapsedTimer>
+#include <QSettings>
 
 #include <cmath>
 #include <cstddef>
@@ -282,11 +283,18 @@ struct DynamicColorProfileApi
         COLORPROFILETYPE,
         COLORPROFILESUBTYPE,
         LPWSTR *);
+    using GetDisplayList = HRESULT(WINAPI *)(
+        WCS_PROFILE_MANAGEMENT_SCOPE,
+        LUID,
+        UINT32,
+        LPWSTR **,
+        PDWORD);
     using GetColorDirectory = BOOL(WINAPI *)(PCWSTR, PWSTR, PDWORD);
 
     HMODULE module = nullptr;
     GetDisplayUserScope getDisplayUserScope = nullptr;
     GetDisplayDefault getDisplayDefault = nullptr;
+    GetDisplayList getDisplayList = nullptr;
     GetColorDirectory getColorDirectory = nullptr;
 
     ~DynamicColorProfileApi()
@@ -306,10 +314,14 @@ struct DynamicColorProfileApi
             GetProcAddress(module, "ColorProfileGetDisplayUserScope"));
         getDisplayDefault = reinterpret_cast<GetDisplayDefault>(
             GetProcAddress(module, "ColorProfileGetDisplayDefault"));
+        getDisplayList = reinterpret_cast<GetDisplayList>(
+            GetProcAddress(module, "ColorProfileGetDisplayList"));
         getColorDirectory = reinterpret_cast<GetColorDirectory>(
             GetProcAddress(module, "GetColorDirectoryW"));
         // GetColorDirectoryW is optional on older supported Windows builds;
         // colorDirectory() has a bounded system-directory fallback.
+        // ColorProfileGetDisplayList is optional so the default-profile path
+        // remains available on older Windows builds.
         return getDisplayUserScope && getDisplayDefault;
     }
 };
@@ -547,7 +559,7 @@ void detachProfileReadCleanup(const std::shared_ptr<AsyncProfileReadState> &stat
     }
 }
 
-ProfileReadResult readProfileBytes(HANDLE file, LARGE_INTEGER fileSize)
+ProfileReadResult readProfileBytes(HANDLE file, LARGE_INTEGER fileSize, DWORD waitBudgetMs)
 {
     ProfileReadResult result;
     if (fileSize.QuadPart < 0 || fileSize.QuadPart > kMaxMhc2ProfileBytes) {
@@ -591,7 +603,7 @@ ProfileReadResult readProfileBytes(HANDLE file, LARGE_INTEGER fileSize)
     else {
         const DWORD waitResult = WaitForSingleObject(
             state->event,
-            static_cast<DWORD>(kProfileReadBudgetMs)
+            waitBudgetMs
         );
         if (waitResult == WAIT_TIMEOUT) {
             CancelIoEx(state->file, &state->overlapped);
@@ -615,49 +627,18 @@ ProfileReadResult readProfileBytes(HANDLE file, LARGE_INTEGER fileSize)
     return result;
 }
 
-ProfileProbe readColorProfile(const DisplayMapping &mapping)
+ProfileProbe readProfileFile(
+    DynamicColorProfileApi &api,
+    const QString &profileName,
+    QElapsedTimer &timer,
+    qint64 budgetMs)
 {
     ProfileProbe result;
-    DynamicColorProfileApi api;
-    result.exportsAvailable = api.load();
-    result.osSupported = result.exportsAvailable;
-    if (!result.exportsAvailable) {
-        return result;
-    }
-
-    const LUID targetLuid = unpackLuid(mapping.targetAdapterLuid);
-    WCS_PROFILE_MANAGEMENT_SCOPE scope = WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE;
-    if (FAILED(api.getDisplayUserScope(targetLuid, mapping.sourceId, &scope))) {
-        return result;
-    }
-    result.scopeSupported = true;
-
-    LPWSTR profileName = nullptr;
-    QElapsedTimer timer;
-    timer.start();
-    const HRESULT profileResult = api.getDisplayDefault(
-        scope,
-        targetLuid,
-        mapping.sourceId,
-        CPT_ICC,
-        CPST_EXTENDED_DISPLAY_COLOR_MODE,
-        &profileName);
-    const QString profileNameValue = profileName
-        ? QString::fromWCharArray(profileName)
-        : QString();
-    if (profileName) {
-        LocalFree(profileName);
-        profileName = nullptr;
-    }
-    if (FAILED(profileResult) || profileNameValue.isEmpty()) {
-        return result;
-    }
-
     result.profileType = ProfileType::Icc;
     result.displayColorMode = DisplayColorMode::Extended;
-    result.profileName = profileNameValue;
+    result.profileName = profileName;
 
-    if (!isSafeProfileBasename(result.profileName)) {
+    if (!isSafeProfileBasename(result.profileName) || timer.elapsed() >= budgetMs) {
         return result;
     }
 
@@ -722,11 +703,217 @@ ProfileProbe readColorProfile(const DisplayMapping &mapping)
         return result;
     }
 
-    const ProfileReadResult read = readProfileBytes(file.handle, fileSize);
+    const qint64 remainingBudgetMs = budgetMs - timer.elapsed();
+    if (remainingBudgetMs <= 0) {
+        return result;
+    }
+    const ProfileReadResult read = readProfileBytes(
+        file.handle,
+        fileSize,
+        static_cast<DWORD>(remainingBudgetMs));
     result.elapsedMs = timer.elapsed();
-    result.readCompleted = read.completed && result.elapsedMs <= kProfileReadBudgetMs;
+    result.readCompleted = read.completed && result.elapsedMs <= budgetMs;
     if (result.readCompleted) {
         result.bytes = read.bytes;
+    }
+    return result;
+}
+
+bool isNoExtendedDefaultResult(HRESULT result)
+{
+    return result == S_OK || result == S_FALSE ||
+           result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+           result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+QStringList readAdvancedColorProfileNames(
+    const DisplayMapping &mapping,
+    WCS_PROFILE_MANAGEMENT_SCOPE scope)
+{
+    const QString sourceKey = QString::number(mapping.sourceId).rightJustified(
+        4, QChar('0'));
+    const QString keyPath = scope == WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER
+        ? QStringLiteral(
+              "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows NT\\CurrentVersion\\"
+              "ICM\\ProfileAssociations\\Display\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\")
+        : QStringLiteral(
+              "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
+              "{4d36e96e-e325-11ce-bfc1-08002be10318}\\");
+    const QSettings settings(keyPath + sourceKey, QSettings::NativeFormat);
+    const QVariant value = settings.value(QStringLiteral("ICMProfileAC"));
+
+    QStringList names = value.toStringList();
+    if (names.isEmpty()) {
+        const QString scalar = value.toString();
+        if (!scalar.isEmpty()) {
+            names.push_back(scalar);
+        }
+    }
+    names.removeAll(QString());
+    return names;
+}
+
+ProfileProbe readColorProfile(const DisplayMapping &mapping, qint64 budgetMs)
+{
+    ProfileProbe result;
+    result.lookupStatus = ProfileLookupStatus::Failed;
+    DynamicColorProfileApi api;
+    result.exportsAvailable = api.load();
+    result.osSupported = result.exportsAvailable;
+    if (!result.exportsAvailable) {
+        return result;
+    }
+
+    const LUID targetLuid = unpackLuid(mapping.targetAdapterLuid);
+    WCS_PROFILE_MANAGEMENT_SCOPE scope = WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE;
+    if (FAILED(api.getDisplayUserScope(targetLuid, mapping.sourceId, &scope))) {
+        return result;
+    }
+    result.scopeSupported = true;
+
+    LPWSTR profileName = nullptr;
+    QElapsedTimer timer;
+    timer.start();
+    const HRESULT profileResult = api.getDisplayDefault(
+        scope,
+        targetLuid,
+        mapping.sourceId,
+        CPT_ICC,
+        CPST_EXTENDED_DISPLAY_COLOR_MODE,
+        &profileName);
+    const QString profileNameValue = profileName
+        ? QString::fromWCharArray(profileName)
+        : QString();
+    if (profileName) {
+        LocalFree(profileName);
+    }
+
+    if (profileNameValue.isEmpty()) {
+        if (isNoExtendedDefaultResult(profileResult)) {
+            result.lookupStatus = ProfileLookupStatus::NoExtendedDefault;
+        }
+        return result;
+    }
+    if (FAILED(profileResult)) {
+        return result;
+    }
+
+    result = readProfileFile(api, profileNameValue, timer, budgetMs);
+    result.exportsAvailable = true;
+    result.osSupported = true;
+    result.scopeSupported = true;
+    result.lookupStatus = ProfileLookupStatus::ExtendedDefaultAvailable;
+    return result;
+}
+
+std::vector<ProfileProbe> readAssociatedColorProfiles(
+    const DisplayMapping &mapping,
+    qint64 budgetMs)
+{
+    constexpr DWORD kMaxAssociatedProfiles = 8;
+
+    std::vector<ProfileProbe> result;
+    QElapsedTimer timer;
+    timer.start();
+    if (budgetMs <= 0) {
+        return result;
+    }
+
+    DynamicColorProfileApi api;
+    const bool exportsAvailable = api.load();
+    if (!exportsAvailable || !api.getDisplayList) {
+        return result;
+    }
+
+    const LUID targetLuid = unpackLuid(mapping.targetAdapterLuid);
+    WCS_PROFILE_MANAGEMENT_SCOPE scope = WCS_PROFILE_MANAGEMENT_SCOPE_SYSTEM_WIDE;
+    if (FAILED(api.getDisplayUserScope(targetLuid, mapping.sourceId, &scope))) {
+        return result;
+    }
+
+    QStringList activeNames = readAdvancedColorProfileNames(mapping, scope);
+    QStringList uniqueActiveNames;
+    for (const QString &activeName : activeNames) {
+        if (!activeName.isEmpty() && !uniqueActiveNames.contains(activeName, Qt::CaseInsensitive)) {
+            uniqueActiveNames.push_back(activeName);
+        }
+    }
+    if (uniqueActiveNames.isEmpty() || uniqueActiveNames.size() > kMaxAssociatedProfiles) {
+        return result;
+    }
+
+    LPWSTR *profileList = nullptr;
+    DWORD profileCount = 0;
+    const HRESULT listResult = api.getDisplayList(
+            scope,
+            targetLuid,
+            mapping.sourceId,
+            &profileList,
+            &profileCount);
+    if (FAILED(listResult)) {
+        if (profileList) {
+            LocalFree(profileList);
+        }
+        return result;
+    }
+
+    if (profileList == nullptr || profileCount == 0 ||
+        profileCount > kMaxAssociatedProfiles) {
+        if (profileList) {
+            LocalFree(profileList);
+        }
+        return result;
+    }
+
+    if (timer.elapsed() >= budgetMs) {
+        LocalFree(profileList);
+        return result;
+    }
+
+    QStringList matchedNames;
+    bool complete = true;
+    for (DWORD index = 0; index < profileCount; ++index) {
+        if (profileList[index] == nullptr || timer.elapsed() >= budgetMs) {
+            complete = false;
+            break;
+        }
+
+        const QString profileName = QString::fromWCharArray(profileList[index]);
+        if (!uniqueActiveNames.contains(profileName, Qt::CaseInsensitive) ||
+            matchedNames.contains(profileName, Qt::CaseInsensitive)) {
+            continue;
+        }
+        matchedNames.push_back(profileName);
+
+        ProfileProbe profile = readProfileFile(api, profileName, timer, budgetMs);
+        profile.exportsAvailable = true;
+        profile.osSupported = true;
+        profile.scopeSupported = true;
+        profile.displayColorMode = DisplayColorMode::Extended;
+
+        if (!profile.readCompleted || profile.elapsedMs < 0 ||
+            profile.elapsedMs > budgetMs || !isSafeProfileBasename(profile.profileName)) {
+            continue;
+        }
+        const auto peak = parseMhc2PeakNits(profile.bytes);
+        if (!peak.has_value()) {
+            continue;
+        }
+
+        profile.parsedMhc2PeakNits = *peak;
+        profile.bytes.clear();
+        if (!result.empty()) {
+            // More than one active Advanced Color profile is ambiguous.
+            result.clear();
+            complete = false;
+            break;
+        }
+        result.push_back(std::move(profile));
+    }
+
+    LocalFree(profileList);
+    if (!complete || matchedNames.size() != uniqueActiveNames.size()) {
+        result.clear();
     }
     return result;
 }
@@ -909,6 +1096,25 @@ bool isSafeProfileBasename(const QString &profileName)
     return true;
 }
 
+bool isUsableProfileProbe(const ProfileProbe &profile, qint64 measuredElapsedMs)
+{
+    return profile.exportsAvailable && profile.osSupported && profile.scopeSupported &&
+           profile.profileType == ProfileType::Icc &&
+           profile.displayColorMode == DisplayColorMode::Extended &&
+           profile.readCompleted && profile.elapsedMs >= 0 &&
+           profile.elapsedMs <= kProfileReadBudgetMs && measuredElapsedMs >= 0 &&
+           measuredElapsedMs <= kProfileReadBudgetMs &&
+           isSafeProfileBasename(profile.profileName);
+}
+
+std::optional<int> profilePeakNits(const ProfileProbe &profile)
+{
+    if (profile.parsedMhc2PeakNits.has_value()) {
+        return profile.parsedMhc2PeakNits;
+    }
+    return parseMhc2PeakNits(profile.bytes);
+}
+
 std::optional<ClientDisplayPreparation> collectClientDisplayPreparation(
     const SelectedDisplay &selectedDisplay,
     const CollectorProvider &provider)
@@ -925,22 +1131,63 @@ std::optional<ClientDisplayPreparation> collectClientDisplayPreparation(
 
     QElapsedTimer profileTimer;
     profileTimer.start();
-    const ProfileProbe profile = provider.readColorProfile(mapping);
+    const ProfileProbe profile = provider.readColorProfile(mapping, kProfileReadBudgetMs);
     const qint64 measuredProfileMs = profileTimer.elapsed();
     const DxgiOutputProbe output = provider.readDxgiOutput(mapping);
 
     ClientDisplayCapabilities capabilities;
     capabilities.selectedDisplayResolution = ClientDisplayResolution::resolved(
         selectedDisplay.geometry.width(), selectedDisplay.geometry.height());
-    if (profile.exportsAvailable && profile.osSupported && profile.scopeSupported &&
-        profile.profileType == ProfileType::Icc &&
-        profile.displayColorMode == DisplayColorMode::Extended &&
-        profile.readCompleted && profile.elapsedMs >= 0 &&
-        profile.elapsedMs <= kProfileReadBudgetMs &&
-        measuredProfileMs <= kProfileReadBudgetMs &&
-        isSafeProfileBasename(profile.profileName)) {
-        if (const auto peak = parseMhc2PeakNits(profile.bytes)) {
+    bool calibratedProfileFound = false;
+    if (isUsableProfileProbe(profile, measuredProfileMs)) {
+        if (const auto peak = profilePeakNits(profile)) {
             setSource(capabilities.calibrated, "windows-icc-mhc2", *peak);
+            calibratedProfileFound = true;
+        }
+    }
+
+    if (!calibratedProfileFound &&
+        profile.lookupStatus == ProfileLookupStatus::NoExtendedDefault &&
+        provider.readAssociatedColorProfiles) {
+        const qint64 remainingBudgetMs = kProfileReadBudgetMs - profileTimer.elapsed();
+        if (remainingBudgetMs > 0) {
+            const std::vector<ProfileProbe> associatedProfiles =
+                provider.readAssociatedColorProfiles(mapping, remainingBudgetMs);
+            const qint64 measuredAssociatedProfileMs = profileTimer.elapsed();
+
+            std::vector<QString> validProfileNames;
+            std::optional<int> associatedPeakNits;
+            for (const ProfileProbe &associated : associatedProfiles) {
+                if (!isUsableProfileProbe(associated, measuredAssociatedProfileMs)) {
+                    continue;
+                }
+                const auto peak = profilePeakNits(associated);
+                if (!peak.has_value()) {
+                    continue;
+                }
+
+                bool duplicate = false;
+                for (const QString &validProfileName : validProfileNames) {
+                    if (sameName(validProfileName, associated.profileName)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    continue;
+                }
+
+                validProfileNames.push_back(associated.profileName);
+                associatedPeakNits = *peak;
+            }
+
+            // Advanced Color can make the default-profile API return no
+            // profile. Only inherit an active associated profile when there
+            // is exactly one valid MHC2 candidate; otherwise leave the source
+            // unset so DXGI remains the next deterministic fallback.
+            if (validProfileNames.size() == 1 && associatedPeakNits.has_value()) {
+                setSource(capabilities.calibrated, "windows-icc-mhc2", *associatedPeakNits);
+            }
         }
     }
 
@@ -1071,6 +1318,7 @@ CollectorProvider makeWindowsCollectorProvider()
         return mapping.value_or(DisplayMapping {});
     };
     provider.readColorProfile = readColorProfile;
+    provider.readAssociatedColorProfiles = readAssociatedColorProfiles;
     provider.readDxgiOutput = readDxgiOutput;
     provider.revalidate = [](const DisplayMapping &mapping, const DxgiOutputProbe &captured) {
         const SelectedDisplay selected {

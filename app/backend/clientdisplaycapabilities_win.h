@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <vector>
 
 #if __has_include("clientdisplaycapabilities.h")
 #include "clientdisplaycapabilities.h"
@@ -57,6 +58,14 @@ enum class DisplayColorMode
 {
     Extended,
     Standard,
+};
+
+enum class ProfileLookupStatus
+{
+    Unknown,
+    ExtendedDefaultAvailable,
+    NoExtendedDefault,
+    Failed,
 };
 
 enum class DxgiColorSpace
@@ -113,10 +122,15 @@ struct ProfileProbe
     bool exportsAvailable = false;
     bool osSupported = false;
     bool scopeSupported = false;
+    ProfileLookupStatus lookupStatus = ProfileLookupStatus::Unknown;
     ProfileType profileType = ProfileType::Other;
     DisplayColorMode displayColorMode = DisplayColorMode::Standard;
     QString profileName;
     QByteArray bytes;
+    // Windows collectors parse associated profiles before returning and clear
+    // bytes. Test providers may leave bytes populated for the collector to
+    // parse, so raw profile data remains provider-owned in either case.
+    std::optional<int> parsedMhc2PeakNits;
     bool readCompleted = false;
     qint64 elapsedMs = 0;
 };
@@ -153,7 +167,9 @@ struct CollectorProvider
 {
     std::function<SelectedDisplay(const QScreen *, quintptr)> resolveSelectedDisplay;
     std::function<DisplayMapping(const SelectedDisplay &)> mapDisplayConfig;
-    std::function<ProfileProbe(const DisplayMapping &)> readColorProfile;
+    std::function<ProfileProbe(const DisplayMapping &, qint64 budgetMs)> readColorProfile;
+    std::function<std::vector<ProfileProbe>(const DisplayMapping &, qint64 budgetMs)>
+        readAssociatedColorProfiles;
     std::function<DxgiOutputProbe(const DisplayMapping &)> readDxgiOutput;
     std::function<bool(const DisplayMapping &, const DxgiOutputProbe &)> revalidate;
     std::function<bool(

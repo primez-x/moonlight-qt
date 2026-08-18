@@ -1,5 +1,7 @@
 #include <QtTest>
 
+#include <vector>
+
 #include "../../app/backend/clientdisplaycapabilities_win.h"
 
 using namespace ClientDisplayCapabilitiesWin;
@@ -50,8 +52,11 @@ struct Fixture
         provider.mapDisplayConfig = [fixture](const SelectedDisplay &) {
             return fixture->mapping;
         };
-        provider.readColorProfile = [fixture](const DisplayMapping &) {
+        provider.readColorProfile = [fixture](const DisplayMapping &, qint64) {
             return fixture->profile;
+        };
+        provider.readAssociatedColorProfiles = [fixture](const DisplayMapping &, qint64) {
+            return fixture->associatedProfiles;
         };
         provider.readDxgiOutput = [fixture](const DisplayMapping &) {
             return fixture->output;
@@ -67,6 +72,8 @@ struct Fixture
         };
         return provider;
     }
+
+    std::vector<ProfileProbe> associatedProfiles;
 };
 
 Fixture validFixture()
@@ -98,6 +105,7 @@ Fixture validFixture()
     fixture.profile.exportsAvailable = true;
     fixture.profile.osSupported = true;
     fixture.profile.scopeSupported = true;
+    fixture.profile.lookupStatus = ProfileLookupStatus::ExtendedDefaultAvailable;
     fixture.profile.profileType = ProfileType::Icc;
     fixture.profile.displayColorMode = DisplayColorMode::Extended;
     fixture.profile.profileName = QStringLiteral("Display.icc");
@@ -137,6 +145,10 @@ private slots:
     void nonPqDetachedOrCloneOutputIsOmitted();
     void identityMutationInvalidatesBothSources();
     void bothSourcesAreNormalizedAndReturned();
+    void advancedColorUsesAssociatedMhc2ProfileWhenDefaultIsUnavailable();
+    void ambiguousAssociatedProfilesAreIgnored();
+    void nonExtendedAssociatedProfileIsIgnored();
+    void failedDefaultDoesNotUseAssociatedProfile();
 };
 
 void ClientDisplayCapabilitiesWinTest::nullSelectedScreenIsFailClosed()
@@ -285,6 +297,81 @@ void ClientDisplayCapabilitiesWinTest::bothSourcesAreNormalizedAndReturned()
     QCOMPARE(result->selectedDisplayResolution.height, 1440);
     QVERIFY(result->calibratedPeakNits.has_value());
     QCOMPARE(*result->calibratedPeakNits, 1000);
+    QVERIFY(result->edidPeakNits.has_value());
+    QCOMPARE(*result->edidPeakNits, 1200);
+}
+
+void ClientDisplayCapabilitiesWinTest::advancedColorUsesAssociatedMhc2ProfileWhenDefaultIsUnavailable()
+{
+    Fixture fixture = validFixture();
+    ProfileProbe associated = fixture.profile;
+    associated.profileName = QStringLiteral("HDR Calibrated Profile.icc");
+    associated.bytes = mhc2Profile(2100.0);
+    fixture.profile = {};
+    fixture.profile.lookupStatus = ProfileLookupStatus::NoExtendedDefault;
+    fixture.associatedProfiles = {associated};
+
+    const auto result = collectCapabilities(fixture.selected, fixture.provider());
+
+    QVERIFY(result.has_value());
+    QVERIFY(result->calibratedPeakNits.has_value());
+    QCOMPARE(*result->calibratedPeakNits, 2100);
+}
+
+void ClientDisplayCapabilitiesWinTest::ambiguousAssociatedProfilesAreIgnored()
+{
+    Fixture fixture = validFixture();
+    ProfileProbe first = fixture.profile;
+    first.profileName = QStringLiteral("HDR Calibrated Profile A.icc");
+    first.bytes = mhc2Profile(1000.0);
+    ProfileProbe second = fixture.profile;
+    second.profileName = QStringLiteral("HDR Calibrated Profile B.icc");
+    second.bytes = mhc2Profile(2100.0);
+    fixture.profile = {};
+    fixture.profile.lookupStatus = ProfileLookupStatus::NoExtendedDefault;
+    fixture.associatedProfiles = {first, second};
+
+    const auto result = collectCapabilities(fixture.selected, fixture.provider());
+
+    QVERIFY(result.has_value());
+    QVERIFY(!result->calibratedPeakNits.has_value());
+    QVERIFY(result->edidPeakNits.has_value());
+    QCOMPARE(*result->edidPeakNits, 1200);
+}
+
+void ClientDisplayCapabilitiesWinTest::nonExtendedAssociatedProfileIsIgnored()
+{
+    Fixture fixture = validFixture();
+    ProfileProbe associated = fixture.profile;
+    associated.profileName = QStringLiteral("SDR Profile.icc");
+    associated.displayColorMode = DisplayColorMode::Standard;
+    associated.bytes = mhc2Profile(2100.0);
+    fixture.profile = {};
+    fixture.profile.lookupStatus = ProfileLookupStatus::NoExtendedDefault;
+    fixture.associatedProfiles = {associated};
+
+    const auto result = collectCapabilities(fixture.selected, fixture.provider());
+
+    QVERIFY(result.has_value());
+    QVERIFY(!result->calibratedPeakNits.has_value());
+    QVERIFY(result->edidPeakNits.has_value());
+    QCOMPARE(*result->edidPeakNits, 1200);
+}
+
+void ClientDisplayCapabilitiesWinTest::failedDefaultDoesNotUseAssociatedProfile()
+{
+    Fixture fixture = validFixture();
+    ProfileProbe associated = fixture.profile;
+    associated.profileName = QStringLiteral("HDR Calibrated Profile.icc");
+    associated.bytes = mhc2Profile(2100.0);
+    fixture.profile = {};
+    fixture.profile.lookupStatus = ProfileLookupStatus::Failed;
+    fixture.associatedProfiles = {associated};
+
+    const auto result = collectCapabilities(fixture.selected, fixture.provider());
+
+    QVERIFY(result.has_value());
+    QVERIFY(!result->calibratedPeakNits.has_value());
     QVERIFY(result->edidPeakNits.has_value());
     QCOMPARE(*result->edidPeakNits, 1200);
 }
