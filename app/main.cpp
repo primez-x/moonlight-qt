@@ -703,6 +703,11 @@ int main(int argc, char *argv[])
     SDL_CaptureMouse(SDL_FALSE);
     SDL_SetRelativeMouseMode(SDL_FALSE);
     SDL_ShowCursor(SDL_ENABLE);
+    // A freshly initialized SDL instance assumes the cursor is already shown
+    // and may therefore skip the Win32 ShowCursor() call. Repair the desktop
+    // display counter left negative by an abnormally terminated stream.
+    while (ShowCursor(TRUE) < 0) {
+    }
 #endif
 #endif
 
