@@ -695,6 +695,15 @@ int main(int argc, char *argv[])
                      SDL_GetError());
         return -1;
     }
+#ifdef Q_OS_WIN32
+    // Normalize cursor state on startup. If a prior streaming process was
+    // terminated before its deferred cleanup ran, do not inherit a clipped,
+    // captured, relative, or hidden cursor into the new UI process.
+    ClipCursor(nullptr);
+    SDL_CaptureMouse(SDL_FALSE);
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SDL_ShowCursor(SDL_ENABLE);
+#endif
 #endif
 
     // Use atexit() to ensure SDL_Quit() is called. This avoids
